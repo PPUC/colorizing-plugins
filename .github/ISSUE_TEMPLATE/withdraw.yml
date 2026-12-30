@@ -1,0 +1,9 @@
+name: Withdraw a plugin
+description: Take a plugin out of the store.
+title: "Withdraw plugin: "
+body:
+  - type: textarea
+    id: reason
+    attributes:
+      label: Reason
+      description: Put the plugin's id behind "Withdraw plugin:" in the title above.

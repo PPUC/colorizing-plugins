@@ -1,0 +1,40 @@
+name: Publish a plugin
+description: Put a plugin, or a new release of one, into the editor's plugin store.
+title: "Publish plugin: "
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        The workflow checks the release and answers here. Someone of the review group then reads
+        the source and approves it. Every new release needs a new request.
+  - type: input
+    id: repository
+    attributes:
+      label: Repository
+      description: The plugin's public GitHub repository.
+      placeholder: owner/name
+    validations:
+      required: true
+  - type: input
+    id: tag
+    attributes:
+      label: Release tag
+      description: The tag of the release. The version comes from plugin.cfg.
+      placeholder: v1.0.0
+    validations:
+      required: true
+  - type: input
+    id: api
+    attributes:
+      label: Oldest editor API version
+      description: >-
+        The oldest version of the editor's plugin API the plugin works with. The store does not
+        offer the plugin to older editors.
+      placeholder: "17"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes for the review
+      description: What the plugin does, what changed, what it connects to or downloads.

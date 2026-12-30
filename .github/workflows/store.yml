@@ -1,0 +1,190 @@
+# Publishes the plugins authors ask for, after someone of the review group approved the release.
+#
+#   answer   reads the issue or comment (tools/store.py) and answers. An approval names the
+#            commit it is for, and only that commit is built.
+#   build    builds the approved commit for each platform. This runs the plugin's own code, so
+#            these jobs may write nothing, get no secrets, and use no caches: a cache written
+#            here would be read by the builds of other plugins.
+#   publish  checks what the builds made without running it, puts it into a release and into
+#            plugins/index.json.
+#
+# The workflow and its scripts come from the default branch, never from an issue or a plugin.
+name: Plugin store
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  answer:
+    name: Answer
+    if: >-
+      github.event.issue.state == 'open' &&
+      (startsWith(github.event.issue.title, 'Publish plugin') ||
+       startsWith(github.event.issue.title, 'Withdraw plugin')) &&
+      (github.event_name == 'issues' || startsWith(github.event.comment.body, '/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      request: ${{ steps.answer.outputs.request }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      NUMBER: ${{ github.event.issue.number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Answer
+        id: answer
+        env:
+          ACTOR: ${{ github.event.sender.login }}
+          EDITOR_REF: ${{ vars.EDITOR_REF }}
+        run: |
+          PERMISSION=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq .permission || echo none)
+          export PERMISSION
+          out="$RUNNER_TEMP/answer"
+          tools/push_index.sh "$out" python3 tools/store.py answer "$GITHUB_EVENT_PATH" "$out"
+          if [ -f "$out/unrelease.txt" ]; then
+            gh release delete "$(cat "$out/unrelease.txt")" -R "$REPO" --yes --cleanup-tag
+          fi
+          tools/tell_issue.sh "$out"
+          if [ -f "$out/request.json" ]; then
+            echo "request=$(cat "$out/request.json")" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build for ${{ matrix.platform }}
+    needs: answer
+    if: needs.answer.outputs.request != ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.answer.outputs.request || '{"matrix":[]}').matrix }}
+    env:
+      ID: ${{ fromJSON(needs.answer.outputs.request).id }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Keep line ends as they are
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: store
+          persist-credentials: false
+      - name: Check out the plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ fromJSON(needs.answer.outputs.request).repository }}
+          ref: ${{ fromJSON(needs.answer.outputs.request).commit }}
+          path: plugin
+          submodules: recursive
+          persist-credentials: false
+      - name: Check out the editor API
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: PPUC/PPUC-Colorizing-DMD
+          ref: ${{ fromJSON(needs.answer.outputs.request).editorCommit }}
+          path: ColorizingDMD
+          sparse-checkout: plugin-api
+          persist-credentials: false
+      - name: Check out the plugin SDK
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: vpinball/vpinball
+          ref: ${{ fromJSON(needs.answer.outputs.request).sdkCommit }}
+          path: vpinball
+          sparse-checkout: plugins/plugins
+          persist-credentials: false
+
+      - name: Install MSYS2 UCRT64 (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        with:
+          msystem: UCRT64
+          update: true
+          cache: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Install tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+      - name: Install tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          here="$(cygpath -m "$GITHUB_WORKSPACE")"
+          bash store/tools/build_plugin.sh "$here/plugin" "$here/ColorizingDMD" "$here/vpinball" \
+            "$ID" "$here/out/$PLATFORM"
+      - name: Build
+        if: runner.os != 'Windows'
+        run: |
+          here="$GITHUB_WORKSPACE"
+          bash store/tools/build_plugin.sh "$here/plugin" "$here/ColorizingDMD" "$here/vpinball" \
+            "$ID" "$here/out/$PLATFORM"
+      - name: Take only the plugin's folder
+        run: |
+          mkdir -p "upload/$PLATFORM"
+          mv "out/$PLATFORM/$ID" "upload/$PLATFORM/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.platform }}
+          path: upload
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish
+    needs: [answer, build]
+    if: ${{ !cancelled() && needs.answer.outputs.request != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      NUMBER: ${{ github.event.issue.number }}
+      BUILT: ${{ needs.build.result }}
+    steps:
+      - name: Tell that a build failed
+        if: needs.build.result != 'success'
+        run: |
+          gh issue comment "$NUMBER" -R "$REPO" --body "Not published: a build failed, see [its log]($GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID). If it was not the plugin's fault, someone with write access can use \`Re-run failed jobs\` there; the approval still holds. Otherwise tag a corrected release and edit this request."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: ${{ runner.temp }}/builds
+          merge-multiple: true
+      - name: Publish
+        env:
+          REQUEST: ${{ needs.answer.outputs.request }}
+        run: |
+          out="$RUNNER_TEMP/publish"
+          printf '%s' "$REQUEST" > "$RUNNER_TEMP/request.json"
+          BEFORE_PUSH=tools/make_release.sh tools/push_index.sh "$out" \
+            python3 tools/store.py publish "$RUNNER_TEMP/request.json" "$RUNNER_TEMP/builds" "$out"
+          tools/tell_issue.sh "$out"
